@@ -5,10 +5,12 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/DATA-DOG/go-sqlmock"
+	"github.com/askdba/mysql-mcp-server/docs"
 	"github.com/askdba/mysql-mcp-server/internal/config"
 	"github.com/askdba/mysql-mcp-server/internal/dbretry"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -1225,6 +1227,58 @@ func TestToolRunQueryPaginationRequiresSelect(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected error when offset is used with non-SELECT")
 	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Errorf("unfulfilled expectations: %v", err)
+	}
+}
+
+func TestResourcesRegistered(t *testing.T) {
+	if docs.QueryOptimizationGuide == "" {
+		t.Fatal("QueryOptimizationGuide embed is empty")
+	}
+	if docs.QueryOptimizationComprehensive == "" {
+		t.Fatal("QueryOptimizationComprehensive embed is empty")
+	}
+}
+
+func TestQueryAdvisorResourceURIs(t *testing.T) {
+	mock, cleanup := setupMockDB(t)
+	defer cleanup()
+
+	// Any DB error causes EXPLAIN to fail gracefully; the prompt still emits
+	// its full closing instruction including the resource URIs.
+	mock.ExpectExec("USE").WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectQuery("EXPLAIN").WillReturnError(fmt.Errorf("mock explain error"))
+
+	ctx := context.Background()
+	result, err := promptQueryAdvisor(ctx, &mcp.GetPromptRequest{
+		Params: &mcp.GetPromptParams{
+			Arguments: map[string]string{
+				"sql":      "SELECT 1",
+				"database": "testdb",
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("promptQueryAdvisor returned error: %v", err)
+	}
+	if len(result.Messages) == 0 {
+		t.Fatal("promptQueryAdvisor returned no messages")
+	}
+	tc, ok := result.Messages[0].Content.(*mcp.TextContent)
+	if !ok {
+		t.Fatalf("expected *mcp.TextContent, got %T", result.Messages[0].Content)
+	}
+	text := tc.Text
+	const uri1 = "docs://mysql-mcp-server/query-optimization-guide"
+	const uri2 = "docs://mysql-mcp-server/query-optimization-comprehensive"
+	if !strings.Contains(text, uri1) {
+		t.Errorf("closing instruction missing %q", uri1)
+	}
+	if !strings.Contains(text, uri2) {
+		t.Errorf("closing instruction missing %q", uri2)
+	}
+
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Errorf("unfulfilled expectations: %v", err)
 	}

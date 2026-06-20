@@ -158,6 +158,19 @@ func toolExplainQuery(
 			return nil, ExplainQueryOutput{}, err
 		}
 	}
+	// Enhanced SQL validation using parser + regex defense-in-depth, matching
+	// run_query. Without this, EXPLAIN bypasses the system-schema guard (and the
+	// MYSQL_MCP_ALLOW_SYSTEM_SCHEMAS opt-in): the allowlist check below is a no-op
+	// when no allowlist is configured, so EXPLAIN could otherwise reach mysql.* /
+	// information_schema.* etc. regardless of the flag.
+	if err := util.ValidateSQLCombined(sqlText); err != nil {
+		logWarn("query rejected by validator", map[string]interface{}{
+			"tool":  "explain_query",
+			"error": err.Error(),
+			"query": util.TruncateQuery(sqlText, 200),
+		})
+		return nil, ExplainQueryOutput{}, fmt.Errorf("query validation failed: %w", err)
+	}
 	if err := requireReferencedSchemasInQuery(sqlText); err != nil {
 		return nil, ExplainQueryOutput{}, err
 	}
@@ -859,16 +872,17 @@ func toolSearchSchema(
 	out := SearchSchemaOutput{Matches: []SchemaMatch{}}
 
 	// 1. Search for matching tables
-	tableQuery := `SELECT TABLE_SCHEMA, TABLE_NAME 
-		FROM information_schema.TABLES 
+	tableQuery := `SELECT TABLE_SCHEMA, TABLE_NAME
+		FROM information_schema.TABLES
 		WHERE TABLE_NAME LIKE ?`
 	var tableArgs []interface{}
 	tableArgs = append(tableArgs, input.Pattern)
 
-	if input.Database != "" {
+	switch {
+	case input.Database != "":
 		tableQuery += " AND TABLE_SCHEMA = ?"
 		tableArgs = append(tableArgs, input.Database)
-	} else if accessControlEnabled() {
+	case accessControlEnabled():
 		allowed := allowedDatabasesLower()
 		if len(allowed) == 0 {
 			return nil, SearchSchemaOutput{}, fmt.Errorf("MYSQL_MCP_ALLOWED_DATABASES is set but empty; cannot run search_schema without a database filter")
@@ -879,7 +893,7 @@ func toolSearchSchema(
 		for _, db := range allowed {
 			tableArgs = append(tableArgs, db)
 		}
-	} else {
+	default:
 		tableQuery += " AND TABLE_SCHEMA NOT IN ('information_schema', 'performance_schema', 'mysql', 'sys')"
 	}
 	tableQuery += " LIMIT ?"
@@ -894,7 +908,7 @@ func toolSearchSchema(
 	for rows.Next() {
 		var m SchemaMatch
 		if err := rows.Scan(&m.Database, &m.Table); err != nil {
-			continue
+			return nil, SearchSchemaOutput{}, fmt.Errorf("scan table row: %w", err)
 		}
 		m.Type = "TABLE"
 		out.Matches = append(out.Matches, m)
@@ -904,16 +918,17 @@ func toolSearchSchema(
 	}
 
 	// 2. Search for matching columns
-	colQuery := `SELECT TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME 
-		FROM information_schema.COLUMNS 
+	colQuery := `SELECT TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME
+		FROM information_schema.COLUMNS
 		WHERE COLUMN_NAME LIKE ?`
 	var colArgs []interface{}
 	colArgs = append(colArgs, input.Pattern)
 
-	if input.Database != "" {
+	switch {
+	case input.Database != "":
 		colQuery += " AND TABLE_SCHEMA = ?"
 		colArgs = append(colArgs, input.Database)
-	} else if accessControlEnabled() {
+	case accessControlEnabled():
 		allowed := allowedDatabasesLower()
 		if len(allowed) == 0 {
 			return nil, SearchSchemaOutput{}, fmt.Errorf("MYSQL_MCP_ALLOWED_DATABASES is set but empty; cannot run search_schema without a database filter")
@@ -924,7 +939,7 @@ func toolSearchSchema(
 		for _, db := range allowed {
 			colArgs = append(colArgs, db)
 		}
-	} else {
+	default:
 		colQuery += " AND TABLE_SCHEMA NOT IN ('information_schema', 'performance_schema', 'mysql', 'sys')"
 	}
 	colQuery += " LIMIT ?"
@@ -940,7 +955,7 @@ func toolSearchSchema(
 		for crows.Next() {
 			var m SchemaMatch
 			if err := crows.Scan(&m.Database, &m.Table, &m.Column); err != nil {
-				continue
+				return nil, SearchSchemaOutput{}, fmt.Errorf("scan column row: %w", err)
 			}
 			m.Type = "COLUMN"
 			out.Matches = append(out.Matches, m)
@@ -986,9 +1001,11 @@ func toolSchemaDiff(
 	defer sourceRows.Close()
 	for sourceRows.Next() {
 		var name string
-		if err := sourceRows.Scan(&name); err == nil {
-			sourceTables[name] = true
+		if err := sourceRows.Scan(&name); err != nil {
+			sourceRows.Close()
+			return nil, SchemaDiffOutput{}, fmt.Errorf("scan source table name: %w", err)
 		}
+		sourceTables[name] = true
 	}
 	if err := sourceRows.Err(); err != nil {
 		return nil, SchemaDiffOutput{}, fmt.Errorf("source tables iteration failed: %w", err)
@@ -1003,9 +1020,11 @@ func toolSchemaDiff(
 	defer targetRows.Close()
 	for targetRows.Next() {
 		var name string
-		if err := targetRows.Scan(&name); err == nil {
-			targetTables[name] = true
+		if err := targetRows.Scan(&name); err != nil {
+			targetRows.Close()
+			return nil, SchemaDiffOutput{}, fmt.Errorf("scan target table name: %w", err)
 		}
+		targetTables[name] = true
 	}
 	if err := targetRows.Err(); err != nil {
 		return nil, SchemaDiffOutput{}, fmt.Errorf("target tables iteration failed: %w", err)
@@ -1030,7 +1049,6 @@ func toolSchemaDiff(
 				Details: fmt.Sprintf("Table exists in %s but missing in %s", input.TargetDatabase, input.SourceDatabase),
 			})
 		} else {
-			// Table exists in both, compare columns
 			diff, err := compareTableSchema(ctx, input.SourceDatabase, input.TargetDatabase, name)
 			if err != nil {
 				return nil, SchemaDiffOutput{}, err
@@ -1063,9 +1081,14 @@ func compareTableSchema(ctx context.Context, sourceDB, targetDB, table string) (
 		cols := make(map[string]string)
 		for rows.Next() {
 			var name, ctype, nullable, def sql.NullString
-			if err := rows.Scan(&name, &ctype, &nullable, &def); err == nil {
-				cols[name.String] = fmt.Sprintf("%s, Null:%s, Def:%s", ctype.String, nullable.String, def.String)
+			if err := rows.Scan(&name, &ctype, &nullable, &def); err != nil {
+				return nil, fmt.Errorf("scan column metadata: %w", err)
 			}
+			defVal := "<NULL>"
+			if def.Valid {
+				defVal = def.String
+			}
+			cols[name.String] = fmt.Sprintf("%s, Null:%s, Def:%s", ctype.String, nullable.String, defVal)
 		}
 		return cols, rows.Err()
 	}
@@ -1472,7 +1495,7 @@ func parseExplainFilteredField(v interface{}) (float64, error) {
 	}
 	f, err := strconv.ParseFloat(s, 64)
 	if err != nil {
-		return 0, fmt.Errorf("%w: cannot parse %q as numeric string: %v", errExplainFilteredValue, s, err)
+		return 0, fmt.Errorf("%w: cannot parse %q as numeric string: %w", errExplainFilteredValue, s, err)
 	}
 	return f, nil
 }

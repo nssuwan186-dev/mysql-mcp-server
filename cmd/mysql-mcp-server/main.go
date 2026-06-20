@@ -158,6 +158,7 @@ func main() {
 		log.Fatalf("config error: %v", err)
 	}
 	initAccessControl(cfg.AllowedDatabases)
+	util.SetAllowSystemSchemas(cfg.AllowSystemSchemas)
 
 	// Daemon mode requires HTTP mode; defer until after config load so we can check.
 	if parsed.daemon {
@@ -277,6 +278,12 @@ func main() {
 
 	// Register multi-DSN tools
 	registerConnectionTools(server)
+
+	// Register prompts (multi-step workflows that gather live data for Claude)
+	registerPrompts(server)
+
+	// Register static documentation as MCP resources
+	registerResources(server)
 
 	// Register vector tools (MYSQL_MCP_VECTOR=1)
 	if cfg.VectorMode {
